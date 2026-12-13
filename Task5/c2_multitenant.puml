@@ -1,0 +1,93 @@
+@startuml
+!include <C4/C4_Container>
+
+title GoFuture: C2 мультитенантной платформы (IAM, изоляция, мониторинг, онбординг)
+
+AddElementTag("iam", $bgColor="#1565C0", $borderColor="#0D47A1", $legendText="IAM")
+AddElementTag("tenant", $bgColor="#2E7D32", $borderColor="#1B5E20", $legendText="управление тенантами и онбординг")
+AddElementTag("obs", $bgColor="#6A1B9A", $borderColor="#4A148C", $legendText="мониторинг")
+AddElementTag("silo", $bgColor="#F9A825", $borderColor="#F57F17", $fontColor="#000000", $legendText="выделенные ресурсы Silo-тенанта")
+AddRelTag("onb", $textColor="#2E7D32", $lineColor="#2E7D32", $lineStyle=BoldLine(), $legendText="поток онбординга (шаги из onboarding.md)")
+
+Person(partner_owner, "Tenant Owner / Admin партнёра")
+Person(partner_staff, "Сотрудник партнёра", "Оператор, финансист, аналитик")
+Person(passenger, "Пассажир / водитель партнёра")
+Person(onb_mgr, "Onboarding Manager GoFuture")
+System_Ext(partner_idp, "IdP партнёра", "Entra ID / Google / Okta")
+System_Ext(partner_sys, "Системы партнёра", "Принимают webhooks, вызывают Partner API")
+
+System_Boundary(gf, "GoFuture Platform (регион)") {
+    Container(portal, "Partner Portal", "React", "Заявка, настройки, SSO, ключи, статус онбординга")
+    Container(apps, "White-label приложения", "iOS/Android/Huawei", "Бренд партнёра, общий код")
+    Container(gateway, "API Gateway + OPA", "Envoy", "Проверка JWT, tenant_id из токена, rate limit на тенанта")
+
+    Container(keycloak, "Keycloak", "OIDC/SAML", "Организации = тенанты, MFA, федерация", $tags="iam")
+    Container(scim, "SCIM endpoint", "", "Провижининг сотрудников партнёра", $tags="iam")
+    Container(opa, "Policy service", "OPA bundles", "RBAC + scope тенанта и региона", $tags="iam")
+
+    Container(tms, "Tenant Management Service", "Python", "Saga онбординга и отключения", $tags="tenant")
+    ContainerDb(registry, "Tenant Registry", "PostgreSQL", "Тенанты, уровень изоляции, регион, ресурсы, статус", $tags="tenant")
+    Container(provisioner, "Provisioner", "Crossplane + ArgoCD + Terraform", "Схемы, БД, namespace, топики, бакеты, ключи", $tags="tenant")
+    Container(config, "Config / Feature flags", "Unleash", "Тарифы и функции по тенанту", $tags="tenant")
+
+    Container(services, "Доменные сервисы (общие)", "Booking, Pricing, Payments, ...", "Контекст тенанта в каждом запросе")
+    ContainerDb(pool_db, "Общие БД сервисов", "PostgreSQL", "Pool: tenant_id + RLS. Bridge: схема на тенанта")
+    ContainerQueue(kafka, "Kafka", "", "tenant_id в конверте, partner.<tenant>.* с ACL")
+    Container(webhooks, "Webhook Dispatcher", "Go", "Доставка событий партнёру с ретраями")
+    ContainerDb(s3, "Object Storage + KMS", "", "Префикс или бакет и ключ на тенанта")
+
+    Container(silo_ns, "Silo namespace тенанта", "Kubernetes", "Выделенные реплики сервисов", $tags="silo")
+    ContainerDb(silo_db, "Выделенный кластер БД", "PostgreSQL", "", $tags="silo")
+
+    Container(prom, "Prometheus / Loki / Tempo", "", "Метки tenant_id и tier", $tags="obs")
+    Container(grafana, "Grafana", "Организация на тенанта", "Дашборды и алерты партнёра, SLO", $tags="obs")
+    Container(metering, "Usage metering", "Flink -> ClickHouse", "Поездки и API-вызовы для биллинга", $tags="obs")
+    Container(audit, "Audit log", "Kafka -> WORM storage + SIEM", "Входы, изменения прав и конфигурации", $tags="obs")
+}
+
+Rel(partner_owner, portal, "1. Заявка, затем настройка", $tags="onb")
+Rel(onb_mgr, portal, "2. Одобрение, тариф, уровень изоляции", $tags="onb")
+Rel(portal, tms, "TenantRequested / Approved", $tags="onb")
+Rel(tms, registry, "3. Запись тенанта", $tags="onb")
+Rel(tms, keycloak, "4. Организация, роли, приглашение владельца", $tags="onb")
+Rel(tms, provisioner, "5-7. Данные, топики, хранилище", $tags="onb")
+Rel(provisioner, pool_db, "Схема / RLS")
+Rel(provisioner, silo_ns, "Namespace, квоты")
+Rel(provisioner, silo_db, "Кластер БД")
+Rel(provisioner, kafka, "Топики, ACL")
+Rel(provisioner, s3, "Бакет, ключ KMS")
+Rel(tms, config, "8. Тарифы и флаги по шаблону страны", $tags="onb")
+Rel(tms, grafana, "9. Организация, дашборды, алерты", $tags="onb")
+Rel(tms, services, "11. Smoke-тест в песочнице", $tags="onb")
+Rel(tms, kafka, "12. TenantActivated", $tags="onb")
+
+Rel(partner_owner, keycloak, "Загружает метаданные SSO")
+Rel(keycloak, partner_idp, "Федерация OIDC/SAML")
+Rel(partner_idp, scim, "Создание и блокировка учёток")
+Rel(scim, keycloak, "Пользователи и группы")
+Rel(partner_staff, portal, "SSO-вход")
+Rel(passenger, apps, "Использует")
+Rel(apps, gateway, "JWT с tenant_id")
+Rel(portal, gateway, "JWT с tenant_id и ролями")
+Rel(gateway, keycloak, "Ключи подписи (кеш)")
+Rel(gateway, opa, "Решение о доступе")
+Rel(gateway, services, "X-Tenant-Id из токена")
+Rel(gateway, silo_ns, "Маршрут Silo-тенанта по реестру")
+Rel(services, registry, "Где данные тенанта (кеш)")
+Rel(services, pool_db, "SET app.tenant_id, RLS")
+Rel(silo_ns, silo_db, "SQL")
+Rel(services, config, "Флаги и тарифы тенанта")
+Rel(services, kafka, "События с tenant_id")
+Rel(kafka, webhooks, "partner.<tenant>.*")
+Rel(webhooks, partner_sys, "Webhooks (подпись HMAC)")
+Rel(partner_sys, gateway, "Partner API, client credentials")
+
+Rel(services, prom, "Метрики, логи, трейсы с tenant_id")
+Rel(prom, grafana, "Запросы с фильтром tenant_id")
+Rel(kafka, metering, "Учёт потребления")
+Rel(keycloak, audit, "Входы, смена ролей")
+Rel(tms, audit, "Изменения тенантов")
+Rel(partner_owner, grafana, "Свои дашборды")
+
+SHOW_LEGEND()
+@enduml

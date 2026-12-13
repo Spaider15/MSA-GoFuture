@@ -1,0 +1,56 @@
+@startuml
+!include <C4/C4_Deployment>
+
+title GoFuture: аварийное переключение SEA-1 -> SEA-2 (точки отказа и механизмы)
+
+AddElementTag("fail", $bgColor="#C62828", $borderColor="#7F0000", $legendText="точка отказа")
+AddElementTag("standby", $bgColor="#F9A825", $borderColor="#F57F17", $fontColor="#000000", $legendText="резерв (warm standby, 30%)")
+AddRelTag("failover", $textColor="#C62828", $lineColor="#C62828", $lineStyle=BoldLine(), $legendText="переключение при аварии")
+AddRelTag("repl", $textColor="#E65100", $lineColor="#E65100", $lineStyle=DashedLine(), $legendText="репликация")
+
+Person(user, "Пассажир / водитель")
+
+Deployment_Node(edge, "Edge (глобально)") {
+    Container(dns, "GeoDNS", "health checks каждые 10 с, TTL 30 с", "F1: регион не отвечает -> исключается из ответа")
+    Container(waf, "WAF / DDoS", "", "")
+}
+Deployment_Node(control, "Глобальный контур") {
+    Container(synth, "Синтетические проверки", "3 точки мира", "Сценарий 'рассчитать цену' раз в 10 с")
+    Container(ctrl, "Failover controller + runbook", "", "Fencing (эпоха региона), промоут, масштабирование")
+    Container(am, "Alertmanager -> дежурный", "", "Подтверждение промоута БД")
+}
+
+Deployment_Node(sea1, "SEA-1 Сингапур (primary)") {
+    Deployment_Node(sea1az, "3 AZ") {
+        Container(gw1, "API Gateway + сервисы", "Kubernetes, 3 AZ", "F2: отказ AZ -> поды в других AZ", $tags="fail")
+        ContainerDb(pg1, "PostgreSQL primary + sync replica", "Patroni", "F3: отказ мастера -> промоут sync replica < 30 с", $tags="fail")
+        ContainerQueue(k1, "Kafka RF=3", "", "F4: отказ брокера -> новые лидеры партиций", $tags="fail")
+        ContainerDb(r1, "Redis + Sentinel", "", "F5: отказ -> переизбрание, позиции восстановятся за 4 с", $tags="fail")
+    }
+}
+
+Deployment_Node(sea2, "SEA-2 Джакарта (DR для SEA-1)") {
+    Container(gw2, "API Gateway + сервисы", "Kubernetes, 30% мощности", "При аварии HPA + cluster autoscaler до 100%", $tags="standby")
+    ContainerDb(pg2, "PostgreSQL standby", "async replica", "Промоут в мастер, RPO < 30 с", $tags="standby")
+    ContainerQueue(k2, "Kafka (зеркало)", "MirrorMaker 2", "Offset'ы консьюмеров синхронизированы", $tags="standby")
+}
+
+System_Ext(pay, "Платёжные провайдеры", "F6: отказ -> circuit breaker, резервный провайдер")
+
+Rel(user, dns, "Резолв")
+Rel(user, waf, "HTTPS")
+Rel(waf, gw1, "Обычный режим")
+Rel(waf, gw2, "После переключения", $tags="failover")
+Rel(synth, gw1, "Проверка")
+Rel(synth, ctrl, "Регион недоступен 3 раза подряд")
+Rel(ctrl, dns, "Исключить SEA-1", $tags="failover")
+Rel(ctrl, am, "Инцидент, запрос подтверждения")
+Rel(ctrl, pg2, "Промоут после подтверждения", $tags="failover")
+Rel(ctrl, gw2, "Масштабировать до 100%", $tags="failover")
+Rel(pg1, pg2, "WAL streaming", $tags="repl")
+Rel(k1, k2, "MirrorMaker 2", $tags="repl")
+Rel(gw1, pay, "Платежи")
+Rel(gw2, pay, "Платежи")
+
+SHOW_LEGEND()
+@enduml

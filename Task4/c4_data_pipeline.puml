@@ -1,0 +1,106 @@
+@startuml
+!include <C4/C4_Container>
+
+title GoFuture: C2 пайплайна данных от микросервисов к ML-платформе и BI
+
+AddElementTag("ml", $bgColor="#00695C", $borderColor="#004D40", $legendText="ML-платформа")
+AddElementTag("bi", $bgColor="#EF6C00", $borderColor="#E65100", $legendText="BI")
+AddElementTag("dq", $bgColor="#6A1B9A", $borderColor="#4A148C", $legendText="качество данных и каталог")
+AddRelTag("hot", $textColor="#C62828", $lineColor="#C62828", $legendText="горячий путь (секунды)")
+AddRelTag("batch", $textColor="#1565C0", $lineColor="#1565C0", $lineStyle=DashedLine(), $legendText="пакетный путь")
+
+Person(analyst, "Аналитик / менеджер")
+Person(ds, "Data Scientist")
+Person(partner, "Партнёр (Task5)")
+
+System_Boundary(services, "Микросервисы региона") {
+    Container(booking, "Booking", "", "")
+    Container(pricing, "Pricing", "", "Запрашивает прогноз спроса")
+    Container(fraud, "Fraud", "", "Запрашивает скоринг")
+    Container(other, "Driver, Payments, Geo, ...", "", "")
+    ContainerDb(svc_db, "БД сервисов", "PostgreSQL", "")
+}
+
+System_Ext(ext, "Внешние данные", "Погода, календарь событий города")
+
+System_Boundary(ingest, "Приём данных (в каждом регионе)") {
+    ContainerQueue(kafka, "Kafka", "Доменные события + CDC", "")
+    Container(debezium, "Debezium", "CDC", "Справочники и сущности без событий")
+    Container(registry, "Schema Registry", "Avro", "Контракты данных", $tags="dq")
+    Container(flink, "Flink ingestion", "", "Валидация, дедупликация, обогащение H3, псевдонимизация")
+    ContainerQueue(quarantine, "Карантин", "Kafka + таблица", "Отбракованные записи с причиной", $tags="dq")
+}
+
+System_Boundary(storage, "Хранение") {
+    ContainerDb(ch, "ClickHouse", "", "Оперативная аналитика, витрины для BI")
+    ContainerDb(bronze, "Lakehouse bronze", "Object Storage + Iceberg", "Сырые события")
+    ContainerDb(silver, "Lakehouse silver", "Iceberg", "Очищенная единая модель")
+    ContainerDb(gold, "Lakehouse gold", "Iceberg", "Витрины и датасеты")
+}
+
+System_Boundary(proc, "Пакетная обработка") {
+    Container(airflow, "Airflow", "Оркестрация", "DAG: трансформации -> проверки -> публикация")
+    Container(spark, "Spark + dbt", "", "bronze -> silver -> gold")
+    Container(dq, "Проверки качества", "dbt tests, Great Expectations", "Блокируют публикацию при ошибке", $tags="dq")
+}
+
+System_Boundary(ml, "ML-платформа") {
+    ContainerDb(fs_off, "Feature Store offline", "Feast + Iceberg", "", $tags="ml")
+    ContainerDb(fs_on, "Feature Store online", "Feast + Redis", "", $tags="ml")
+    Container(train, "Обучение", "Kubeflow Pipelines, Spark, GPU", "Спрос, фрод, ETA", $tags="ml")
+    Container(mlflow, "MLflow", "Эксперименты, реестр моделей", "", $tags="ml")
+    Container(serving, "KServe", "Инференс в регионе", "Модели спроса и фрода, canary", $tags="ml")
+    Container(drift, "Мониторинг моделей", "Evidently + Prometheus", "Дрейф фич и качества", $tags="ml")
+}
+
+System_Boundary(bi, "BI") {
+    Container(datalens, "DataLens", "BI", "Дашборды и отчёты, фильтр по tenant_id", $tags="bi")
+}
+
+Container(catalog, "OpenMetadata + OpenLineage", "Каталог", "Владельцы, ПДн, SLA свежести, lineage", $tags="dq")
+Container(grafana, "Prometheus + Grafana", "Наблюдаемость", "Метрики качества данных и пайплайнов")
+
+Rel(booking, kafka, "Доменные события (outbox)", $tags="hot")
+Rel(other, kafka, "Доменные события", $tags="hot")
+Rel(svc_db, debezium, "WAL")
+Rel(debezium, kafka, "CDC-топики")
+Rel(kafka, registry, "Проверка схем")
+Rel(ext, airflow, "Загрузка по расписанию", $tags="batch")
+
+Rel(kafka, flink, "Все события", $tags="hot")
+Rel(flink, quarantine, "Невалидные записи")
+Rel(flink, ch, "Пачки каждые 5 с", $tags="hot")
+Rel(flink, fs_on, "Онлайн-фичи", $tags="hot")
+Rel(flink, bronze, "Микропачки 1-5 мин")
+
+Rel(airflow, spark, "Запуск", $tags="batch")
+Rel(spark, bronze, "Читает", $tags="batch")
+Rel(spark, silver, "Пишет", $tags="batch")
+Rel(spark, gold, "Пишет", $tags="batch")
+Rel(airflow, dq, "Шаг DAG", $tags="batch")
+Rel(dq, gold, "Проверяет", $tags="batch")
+Rel(airflow, ch, "Публикация витрин после проверок", $tags="batch")
+Rel(gold, fs_off, "Материализация фич", $tags="batch")
+
+Rel(ds, train, "Эксперименты")
+Rel(train, fs_off, "Point-in-time датасеты", $tags="batch")
+Rel(train, mlflow, "Модели, метрики")
+Rel(mlflow, serving, "Одобренная версия")
+Rel(serving, fs_on, "Фичи при инференсе", $tags="hot")
+Rel(pricing, serving, "Прогноз спроса", "gRPC", $tags="hot")
+Rel(fraud, serving, "Скоринг", "gRPC", $tags="hot")
+Rel(serving, kafka, "Предсказания (для обратной связи)")
+Rel(drift, serving, "Распределения фич и предсказаний")
+
+Rel(datalens, ch, "SQL")
+Rel(analyst, datalens, "Дашборды")
+Rel(partner, datalens, "Свои отчёты")
+
+Rel(airflow, catalog, "Lineage")
+Rel(spark, catalog, "Lineage")
+Rel(dq, catalog, "Результаты проверок")
+Rel(dq, grafana, "Метрики качества")
+Rel(flink, grafana, "Лаг, доля карантина")
+
+SHOW_LEGEND()
+@enduml

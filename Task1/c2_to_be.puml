@@ -1,0 +1,111 @@
+@startuml
+!include <C4/C4_Container>
+
+title GoFuture: C2 To-Be после декомпозиции (с механизмами обратной совместимости)
+
+AddElementTag("compat", $bgColor="#2E7D32", $borderColor="#1B5E20", $legendText="механизм обратной совместимости")
+AddElementTag("legacy", $bgColor="#9E9E9E", $borderColor="#616161", $legendText="монолит, выводится к концу года")
+AddRelTag("compat", $textColor="#2E7D32", $lineColor="#2E7D32", $legendText="поток миграции / совместимости")
+
+Person(passenger, "Пассажир")
+Person(driver, "Водитель")
+Person(manager, "Корпоративный менеджер")
+Person(accountant, "Бухгалтер")
+
+System_Boundary(gf, "GoFuture Platform (Managed Kubernetes)") {
+    Container(app_passenger, "Пассажирское приложение", "iOS/Android/Huawei", "Старые версии ходят в /v1, новые в /v2")
+    Container(app_driver, "Водительское приложение", "iOS/Android/Huawei", "Отправляет геопозицию раз в 4 с")
+    Container(portal, "Корпоративный портал", "React", "")
+    Container(admin, "Админ-панель", "Django Admin -> SPA", "Переводится на API сервисов последней")
+
+    Container(gateway, "API Gateway", "Envoy / Yandex API Gateway", "Strangler Fig: маршрутизация монолит или сервис по пути, версии и проценту трафика, аутентификация, rate limit", $tags="compat")
+    Container(bff, "BFF (mobile / web)", "Python FastAPI", "Собирает ответ из нескольких сервисов, сохраняет формат старого API", $tags="compat")
+
+    Container(monolith, "GoFuture Monolith", "Django", "Оставшаяся логика, тонеет с каждым этапом", $tags="legacy")
+    Container(acl, "Anti-Corruption Layer", "Django app в монолите", "Фасад: вызовы старых модулей перенаправляет в новые сервисы", $tags="compat")
+    ContainerDb(db_legacy, "Основная БД (legacy)", "PostgreSQL", "Таблицы уходят в БД сервисов по мере миграции", $tags="legacy")
+
+    Container(identity, "Identity Service", "Keycloak", "OAuth2/OIDC, SSO")
+    Container(booking, "Booking Service", "Python", "Поездки, оркестратор Saga")
+    Container(corp, "Corporate Accounts", "Python", "Компании, лимиты")
+    Container(driver_svc, "Driver Service", "Python", "Водители, авто, смены")
+    Container(location, "Location Service", "Go", "Приём геопозиции, 175 тыс. событий/с")
+    Container(dispatch, "Dispatch Service", "Go", "Подбор водителя, перераспределение")
+    Container(geo, "Geo Service", "Python", "Зоны, ETA, маршруты")
+    Container(pricing, "Pricing Service", "Python", "Цена, тарифы, surge")
+    Container(payments, "Payments Service", "Python", "Холд, списание, возвраты")
+    Container(payouts, "Payouts Service", "Python", "Балансы и выплаты водителям")
+    Container(notification, "Notification Service", "Python", "Push, SMS, email")
+    Container(fraud, "Fraud Service", "Python", "Скоринг в реальном времени")
+
+    ContainerDb(db_booking, "Booking DB", "PostgreSQL, шарды по региону")
+    ContainerDb(db_driver, "Driver DB", "PostgreSQL")
+    ContainerDb(geo_index, "Геоиндекс", "Redis GEO")
+    ContainerDb(db_pricing, "Pricing DB", "PostgreSQL + Redis")
+    ContainerDb(db_payments, "Payments DB", "PostgreSQL")
+
+    ContainerQueue(kafka, "Event Bus", "Kafka", "Доменные события и CDC-топики")
+    Container(schema_reg, "Schema Registry", "Avro, режим BACKWARD", "Не даёт выкатить несовместимую схему события", $tags="compat")
+    Container(cdc, "CDC", "Debezium", "Синхронизирует данные legacy БД и БД сервисов в обе стороны на время переезда", $tags="compat")
+
+    Container(analytics, "Analytics Platform", "Flink + ClickHouse", "Подробно в Task4")
+}
+
+System_Ext(yandex_pay, "Яндекс Пэй")
+System_Ext(yandex_maps, "Яндекс Карты")
+System_Ext(push, "FCM / APNs / Huawei Push")
+System_Ext(bank_api, "API Банка")
+
+Rel(passenger, app_passenger, "Использует")
+Rel(driver, app_driver, "Использует")
+Rel(manager, portal, "Использует")
+Rel(accountant, admin, "Использует")
+
+Rel(app_passenger, gateway, "HTTPS /v1, /v2")
+Rel(app_driver, gateway, "HTTPS, gRPC-stream для геопозиции")
+Rel(portal, gateway, "HTTPS")
+Rel(admin, gateway, "HTTPS")
+
+Rel(gateway, identity, "Проверка токенов")
+Rel(gateway, bff, "Новые маршруты")
+Rel(gateway, monolith, "Ещё не вынесенные маршруты", $tags="compat")
+Rel(gateway, location, "Поток геопозиции")
+Rel(bff, booking, "REST/gRPC")
+Rel(bff, driver_svc, "REST/gRPC")
+Rel(bff, corp, "REST/gRPC")
+
+Rel(monolith, acl, "Старые вызовы модулей")
+Rel(acl, booking, "REST", $tags="compat")
+Rel(acl, pricing, "REST", $tags="compat")
+Rel(monolith, db_legacy, "ORM")
+
+Rel(booking, pricing, "Цена заказа", "gRPC")
+Rel(booking, dispatch, "Найти водителя", "gRPC")
+Rel(dispatch, geo_index, "Ближайшие свободные водители")
+Rel(location, geo_index, "Текущая позиция")
+Rel(location, kafka, "DriverLocationUpdated")
+Rel(dispatch, geo, "ETA")
+Rel(geo, yandex_maps, "Маршруты и геокодинг")
+Rel(payments, yandex_pay, "Холд и списание")
+Rel(payouts, bank_api, "Выплаты")
+Rel(notification, push, "Push")
+
+Rel(booking, db_booking, "SQL")
+Rel(driver_svc, db_driver, "SQL")
+Rel(pricing, db_pricing, "SQL")
+Rel(payments, db_payments, "SQL")
+
+Rel(booking, kafka, "Публикует события поездки (outbox)")
+Rel(kafka, payments, "Команды и события Saga")
+Rel(kafka, notification, "События для уведомлений")
+Rel(kafka, fraud, "Поездки и платежи")
+Rel(kafka, pricing, "Спрос и предложение")
+Rel(kafka, payouts, "TripCompleted, PaymentCaptured")
+Rel(kafka, analytics, "Все события")
+Rel(kafka, schema_reg, "Проверка схем")
+
+Rel(db_legacy, cdc, "WAL", $tags="compat")
+Rel(cdc, kafka, "CDC-топики legacy.*", $tags="compat")
+
+SHOW_LEGEND()
+@enduml
