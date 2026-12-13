@@ -1,0 +1,45 @@
+@startuml
+!include <C4/C4_Component>
+
+title GoFuture: C3 Tenant Management Service (онбординг партнёров)
+
+Container(portal, "Partner Portal", "React", "")
+Container_Ext(keycloak, "Keycloak", "", "")
+Container_Ext(provisioner, "Crossplane / ArgoCD", "", "")
+Container_Ext(config, "Config / Feature flags", "", "")
+Container_Ext(grafana, "Grafana API", "", "")
+Container_Ext(payment, "Платёжный провайдер", "", "Sub-merchant")
+ContainerQueue(kafka, "Kafka", "", "tenant.lifecycle.events")
+
+Container_Boundary(tms, "Tenant Management Service") {
+    Component(api, "Tenant API", "FastAPI", "Заявки, статус, одобрение, отключение")
+    Component(saga, "Onboarding Saga Orchestrator", "Конечный автомат", "Шаги 3-12, повторы, компенсации")
+    Component(templates, "Country & Tier Templates", "", "Шаблоны тарифов, флагов, ресурсов по стране и уровню изоляции")
+    Component(iam_step, "IAM Provisioning Step", "", "Организация, роли, приглашение, SSO")
+    Component(infra_step, "Infra Provisioning Step", "", "Claims Crossplane: схема/БД, топики, бакет, ключ")
+    Component(cfg_step, "Config Step", "", "Тарифы, флаги, адаптеры, sub-merchant")
+    Component(obs_step, "Observability Step", "", "Grafana org, дашборды, SLO, алерты")
+    Component(verify, "Smoke Test Runner", "", "Синтетический заказ в песочнице")
+    Component(outbox, "Outbox", "", "События жизненного цикла тенанта")
+    ComponentDb(db, "Tenant Registry DB", "PostgreSQL", "tenants, onboarding_saga, resources, outbox")
+}
+
+Rel(portal, api, "REST")
+Rel(api, saga, "Старт / отмена")
+Rel(saga, templates, "Параметры по стране и тарифу")
+Rel(saga, iam_step, "Шаг 4")
+Rel(saga, infra_step, "Шаги 5-7")
+Rel(saga, cfg_step, "Шаг 8")
+Rel(saga, obs_step, "Шаг 9")
+Rel(saga, verify, "Шаг 11")
+Rel(saga, db, "Состояние Saga")
+Rel(saga, outbox, "Tenant*Ready, TenantActivated")
+Rel(outbox, kafka, "Debezium")
+Rel(iam_step, keycloak, "Admin API")
+Rel(infra_step, provisioner, "Git / Claims")
+Rel(cfg_step, config, "API")
+Rel(cfg_step, payment, "API")
+Rel(obs_step, grafana, "API")
+
+SHOW_LEGEND()
+@enduml

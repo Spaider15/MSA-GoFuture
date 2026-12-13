@@ -1,0 +1,37 @@
+@startuml
+!include <C4/C4_Dynamic>
+
+AddElementTag("new", $bgColor="#C62828", $borderColor="#8E0000", $legendText="добавлено в Task3")
+AddRelTag("new", $textColor="#C62828", $lineColor="#C62828", $legendText="новая связь")
+
+title GoFuture: геомаршрутизация пассажира (путешественник из Малайзии заказывает такси в Джакарте)
+
+Person(passenger, "Пассажир", "Находится в Джакарте")
+Container(dns, "GeoDNS", "latency + health checks", "api.gofuture.com", $tags="new")
+Container(edge, "Edge POP Джакарта", "Anycast, CDN, WAF", "TLS терминация", $tags="new")
+
+Boundary(sea2, "SEA-2 Джакарта") {
+    Container(gw2, "API Gateway + Region Discovery", "Envoy", "Полигоны городов -> region_id", $tags="new")
+    Container(booking2, "Booking Service", "Python", "Поездки Индонезии")
+}
+Boundary(sea1, "SEA-1 Сингапур") {
+    Container(gw1, "API Gateway", "Envoy", "")
+    Container(identity1, "Identity (домашний регион)", "Keycloak", "Профиль пассажира из Малайзии")
+}
+Boundary(global, "Глобальный контур") {
+    Container(dir, "User Directory", "", "user_id -> домашний регион", $tags="new")
+}
+
+Rel(passenger, dns, "Резолв api.gofuture.com", $tags="new")
+Rel(dns, passenger, "Адрес ближайшего живого edge", $tags="new")
+Rel(passenger, edge, "POST /region/discover {lat, lon}", $tags="new")
+Rel(edge, gw2, "Ближайший регион", $tags="new")
+Rel(gw2, passenger, "region=SEA-2, endpoint=jkt.api.gofuture.com (кеш в приложении)", $tags="new")
+Rel(passenger, gw2, "POST /v2/trips, X-Region: SEA-2")
+Rel(gw2, dir, "Домашний регион пользователя (кеш)", $tags="new")
+Rel(gw2, gw1, "Нужные для поездки поля профиля, mTLS", $tags="new")
+Rel(gw1, identity1, "Имя, рейтинг, токен платёжного метода")
+Rel(gw2, booking2, "Создать поездку в SEA-2")
+
+SHOW_LEGEND()
+@enduml

@@ -1,0 +1,103 @@
+@startuml
+!include <C4/C4_Container>
+
+title GoFuture: C2 событийной платформы (один регион)
+
+AddElementTag("obs", $bgColor="#6A1B9A", $borderColor="#4A148C", $legendText="мониторинг")
+AddElementTag("stream", $bgColor="#00838F", $borderColor="#006064", $legendText="потоковая обработка")
+AddRelTag("obs", $textColor="#6A1B9A", $lineColor="#6A1B9A", $legendText="метрики, логи, трейсы")
+
+Person(passenger, "Пассажир")
+Person(driver, "Водитель")
+Person(sre, "SRE / дежурный")
+
+System_Boundary(region, "Регион (Managed Kubernetes)") {
+    Container(gateway, "API Gateway", "Envoy", "")
+    Container(booking, "Booking Service", "Python", "Оркестратор Saga заказа, outbox")
+    Container(pricing, "Pricing Service", "Python", "Цена = тариф x surge из Redis")
+    Container(dispatch, "Dispatch Service", "Go", "Подбор с учётом перераспределения")
+    Container(location, "Location Service", "Go", "Приём геопозиции")
+    Container(payments, "Payments Service", "Python", "Холд, списание, outbox")
+    Container(payouts, "Payouts Service", "Python", "Начисления водителям")
+    Container(fraud, "Fraud Service", "Python", "Скоринг")
+    Container(notification, "Notification Service", "Python", "Push")
+
+    ContainerDb(booking_db, "Booking DB", "PostgreSQL", "trips, trip_saga, outbox, processed_events")
+    ContainerDb(payments_db, "Payments DB", "PostgreSQL", "payments, outbox, processed_events")
+    ContainerDb(redis, "Redis", "GEO + кеш", "Позиции водителей, surge по ячейкам")
+
+    Container(debezium, "Debezium (Kafka Connect)", "CDC", "Публикует outbox-таблицы в Kafka")
+    ContainerQueue(kafka, "Kafka (региональный кластер)", "3 брокера в 3 AZ", "booking.trip.events, booking.saga.commands/replies, geo.driver-location.events, pricing.surge.*, payments.*, *.retry, *.dlq")
+    Container(registry, "Schema Registry", "Avro", "BACKWARD-совместимость")
+
+    Container(flink, "Flink (Kubernetes Operator)", "Apache Flink", "demand-supply, surge-calculator, driver-redistribution, fraud-features, events-to-clickhouse", $tags="stream")
+    ContainerDb(s3, "Object Storage", "S3", "Checkpoints Flink")
+    ContainerDb(clickhouse, "ClickHouse", "Аналитика", "Сырые события и витрины")
+
+    Container(otel, "OpenTelemetry Collector", "", "Трейсы и метрики сервисов", $tags="obs")
+    Container(prom, "Prometheus", "", "Метрики региона", $tags="obs")
+    Container(exporters, "Экспортёры", "kminion, JMX exporter, Flink reporter", "Лаг, брокеры, checkpoints", $tags="obs")
+    Container(loki, "Loki", "", "Логи с trace_id", $tags="obs")
+    Container(tempo, "Tempo", "", "Трейсы", $tags="obs")
+    Container(akhq, "AKHQ", "Kafka UI", "Просмотр DLQ, переотправка", $tags="obs")
+}
+
+System_Boundary(global, "Глобальный контур наблюдаемости") {
+    Container(vm, "VictoriaMetrics", "", "Метрики всех регионов, SLO за 30 дней", $tags="obs")
+    Container(grafana, "Grafana", "", "Дашборды Kafka, Flink, Saga, бизнес", $tags="obs")
+    Container(alert, "Alertmanager", "", "Burn-rate алерты", $tags="obs")
+}
+
+System_Ext(yandex_pay, "Яндекс Пэй")
+System_Ext(push, "FCM / APNs / Huawei Push")
+
+Rel(passenger, gateway, "Заказ")
+Rel(driver, gateway, "Геопозиция, статусы")
+Rel(gateway, booking, "Создать заказ")
+Rel(gateway, location, "gRPC stream")
+Rel(booking, pricing, "Цена", "gRPC")
+Rel(pricing, redis, "surge по ячейке")
+Rel(location, redis, "GEOADD")
+Rel(location, kafka, "DriverLocationUpdated", "acks=1")
+Rel(dispatch, redis, "Поиск водителей")
+
+Rel(booking, booking_db, "Состояние + outbox в одной транзакции")
+Rel(payments, payments_db, "Состояние + outbox")
+Rel(debezium, booking_db, "WAL")
+Rel(debezium, payments_db, "WAL")
+Rel(debezium, kafka, "Публикует события и команды", "acks=all")
+Rel(kafka, registry, "Схемы")
+
+Rel(kafka, booking, "replies: PaymentAuthorized, DriverAssigned, FraudCheckCompleted")
+Rel(kafka, payments, "AuthorizePayment, CapturePayment, ReleasePayment")
+Rel(kafka, dispatch, "FindDriver, redistribution.events")
+Rel(kafka, fraud, "CheckFraud, fraud.features")
+Rel(kafka, notification, "Хореография: TripStarted, DriverAssigned")
+Rel(kafka, payouts, "Хореография: PaymentCaptured")
+Rel(payments, yandex_pay, "Холд, списание")
+Rel(notification, push, "Push")
+
+Rel(kafka, flink, "Все потоки")
+Rel(flink, kafka, "pricing.surge.*, redistribution, fraud.features")
+Rel(flink, redis, "Текущий surge")
+Rel(flink, s3, "Checkpoints")
+Rel(flink, clickhouse, "Пачки событий")
+
+Rel(booking, otel, "OTLP", $tags="obs")
+Rel(payments, otel, "OTLP", $tags="obs")
+Rel(otel, tempo, "Трейсы", $tags="obs")
+Rel(otel, prom, "Метрики", $tags="obs")
+Rel(exporters, kafka, "Читает лаг и метрики", $tags="obs")
+Rel(exporters, flink, "Метрики задач", $tags="obs")
+Rel(prom, exporters, "scrape", $tags="obs")
+Rel(prom, vm, "remote_write", $tags="obs")
+Rel(vm, grafana, "PromQL", $tags="obs")
+Rel(loki, grafana, "LogQL", $tags="obs")
+Rel(tempo, grafana, "Трейсы", $tags="obs")
+Rel(vm, alert, "Правила SLO", $tags="obs")
+Rel(alert, sre, "PagerDuty / Telegram", $tags="obs")
+Rel(sre, akhq, "Разбор DLQ")
+Rel(akhq, kafka, "Чтение, переотправка")
+
+SHOW_LEGEND()
+@enduml

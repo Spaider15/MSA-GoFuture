@@ -1,0 +1,93 @@
+@startuml
+!include <C4/C4_Container>
+
+title GoFuture: C2 региона со средствами защиты (изменения выделены красным)
+
+AddElementTag("new", $bgColor="#C62828", $borderColor="#7F0000", $fontColor="#FFFFFF", $legendText="добавлено в Task3 (защита)")
+AddRelTag("new", $textColor="#C62828", $lineColor="#C62828", $legendText="новая связь")
+AddBoundaryTag("newzone", $borderColor="#C62828", $fontColor="#C62828", $legendText="новая сетевая зона")
+
+Person(passenger, "Пассажир")
+Person(driver, "Водитель")
+Person(manager, "Корп. менеджер")
+Person(engineer, "Инженер / SRE")
+Person_Ext(attacker, "Злоумышленник / боты")
+
+System_Boundary(edge, "Edge (глобальный)", $tags="newzone") {
+    Container(ddos, "DDoS Protection", "Yandex DDoS Protection / AWS Shield", "Фильтрация L3/L4 на anycast", $tags="new")
+    Container(waf, "WAF + Bot management", "Smart Web Security / AWS WAF", "OWASP Top 10, боты, лимиты по устройству", $tags="new")
+    Container(geodns, "GeoDNS", "health checks", "Ближайший живой регион", $tags="new")
+}
+
+System_Boundary(region, "Регион GoFuture") {
+    Boundary(dmz, "DMZ (публичная подсеть)", $tags="newzone") {
+        Container(alb, "L7 балансировщик", "ALB", "TLS 1.3")
+        Container(gateway, "API Gateway", "Envoy", "JWT, rate limiting, маршрутизация, Region Discovery")
+    }
+    Boundary(appzone, "Зона приложений (приватная подсеть, Kubernetes)", $tags="newzone") {
+        Container(mesh, "Service Mesh", "Istio", "mTLS между сервисами, политики авторизации", $tags="new")
+        Container(netpol, "NetworkPolicy", "Cilium", "Default deny, разрешения по графу вызовов", $tags="new")
+        Container(identity, "Identity Service", "Keycloak", "OAuth2/OIDC, MFA для сотрудников")
+        Container(bff, "BFF", "FastAPI", "")
+        Container(booking, "Booking Service", "Python", "")
+        Container(pricing, "Pricing Service", "Python", "")
+        Container(dispatch, "Dispatch + Location", "Go", "")
+        Container(payments, "Payments / Payouts", "Python", "Изолированный namespace (PCI scope)")
+        Container(notification, "Notification Service", "Python", "")
+        Container(egress, "Egress Gateway", "Istio egress + firewall", "Выход только на разрешённые адреса", $tags="new")
+        Container(admission, "Admission control", "Kyverno + cosign", "Только подписанные образы", $tags="new")
+    }
+    Boundary(datazone, "Зона данных (изолированная подсеть)", $tags="newzone") {
+        ContainerDb(dbs, "PostgreSQL сервисов", "3 AZ", "Шифрование KMS, своя учётка на сервис")
+        ContainerQueue(kafka, "Kafka", "3 AZ", "TLS + SASL, ACL на топики")
+        ContainerDb(redis, "Redis", "", "TLS, AUTH")
+    }
+    Container(secrets, "Secrets Manager + KMS", "Lockbox / Vault", "Секреты и ключи шифрования региона", $tags="new")
+    Container(bastion, "Zero Trust доступ", "Teleport / IAP", "SSO + MFA, запись сессий", $tags="new")
+    Container(fw, "Firewall / Security Groups", "VPC", "Правила между зонами DMZ, приложений и данных", $tags="new")
+}
+
+Container(siem, "SIEM", "Security Onion / облачный SIEM", "Журналы WAF, IAM, K8s audit, БД", $tags="new")
+Container(ci, "CI/CD", "GitLab CI / Jenkins + ArgoCD", "SAST, Trivy, подпись образов")
+
+System_Ext(yandex_pay, "Платёжные шлюзы")
+System_Ext(maps, "Картографические сервисы")
+System_Ext(push, "FCM / APNs / HMS")
+System_Ext(bank, "API банков")
+
+Rel(passenger, geodns, "DNS", $tags="new")
+Rel(passenger, ddos, "HTTPS", $tags="new")
+Rel(driver, ddos, "HTTPS / gRPC", $tags="new")
+Rel(manager, ddos, "HTTPS", $tags="new")
+Rel(attacker, ddos, "Атаки, боты", $tags="new")
+Rel(ddos, waf, "Очищенный трафик", $tags="new")
+Rel(waf, alb, "Разрешённые запросы", $tags="new")
+Rel(alb, gateway, "HTTPS")
+Rel(gateway, identity, "Проверка токена")
+Rel(gateway, bff, "mTLS")
+Rel(bff, booking, "mTLS")
+Rel(booking, pricing, "mTLS")
+Rel(booking, dispatch, "mTLS")
+Rel(booking, kafka, "TLS")
+Rel(kafka, payments, "TLS")
+Rel(kafka, notification, "TLS")
+Rel(booking, dbs, "TLS")
+Rel(payments, dbs, "TLS")
+Rel(dispatch, redis, "TLS")
+Rel(mesh, booking, "Политики, сертификаты", $tags="new")
+Rel(payments, egress, "Исходящие вызовы", $tags="new")
+Rel(notification, egress, "Исходящие вызовы", $tags="new")
+Rel(dispatch, egress, "Исходящие вызовы", $tags="new")
+Rel(egress, yandex_pay, "Allowlist", $tags="new")
+Rel(egress, bank, "Allowlist", $tags="new")
+Rel(egress, maps, "Allowlist", $tags="new")
+Rel(egress, push, "Allowlist", $tags="new")
+Rel(secrets, payments, "Секреты, ключи", $tags="new")
+Rel(engineer, bastion, "SSO + MFA", $tags="new")
+Rel(bastion, dbs, "Аудируемый доступ", $tags="new")
+Rel(waf, siem, "Журналы", $tags="new")
+Rel(identity, siem, "Журналы входа", $tags="new")
+Rel(ci, admission, "Подписанные образы", $tags="new")
+
+SHOW_LEGEND()
+@enduml

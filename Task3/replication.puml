@@ -1,0 +1,73 @@
+@startuml
+!include <C4/C4_Deployment>
+
+title GoFuture: схема репликации данных между регионами
+
+AddRelTag("sync", $textColor="#1B5E20", $lineColor="#1B5E20", $legendText="синхронная репликация (RPO 0)")
+AddRelTag("async", $textColor="#E65100", $lineColor="#E65100", $lineStyle=DashedLine(), $legendText="асинхронная репликация")
+AddRelTag("anon", $textColor="#6A1B9A", $lineColor="#6A1B9A", $lineStyle=DottedLine(), $legendText="только агрегаты / псевдонимизированные данные")
+
+Deployment_Node(global, "Глобальный контур (SEA-1, резерв LATAM-1)") {
+    ContainerDb(cfg, "Global Config DB", "PostgreSQL", "Тарифы, партнёры, флаги, user -> регион")
+    ContainerQueue(gkafka, "Global Kafka", "compact-топики", "config.*")
+    ContainerDb(gch, "Central ClickHouse", "", "Агрегаты всех регионов")
+}
+
+Deployment_Node(sea1, "SEA-1 Сингапур (AWS ap-southeast-1)") {
+    Deployment_Node(sea1a, "AZ-a") {
+        ContainerDb(sea1_pg_m, "PostgreSQL primary", "Booking, Payments, Users")
+    }
+    Deployment_Node(sea1b, "AZ-b") {
+        ContainerDb(sea1_pg_s, "PostgreSQL sync replica", "")
+    }
+    Deployment_Node(sea1c, "AZ-c") {
+        ContainerDb(sea1_pg_a, "PostgreSQL async replica", "Чтение, отчёты")
+    }
+    ContainerQueue(sea1_k, "Kafka", "RF=3 по AZ", "")
+    ContainerDb(sea1_ch, "ClickHouse региона", "", "Сырые события с ПДн")
+}
+
+Deployment_Node(sea2, "SEA-2 Джакарта (AWS ap-southeast-3), DR для SEA-1") {
+    ContainerDb(sea2_pg_dr, "Standby SEA-1", "PostgreSQL", "Данные SEA-1 без требований локализации")
+    ContainerQueue(sea2_k, "Kafka", "зеркало SEA-1 + свои топики", "")
+    ContainerDb(sea2_pg, "PostgreSQL Индонезии", "3 AZ", "Данные граждан ID не покидают страну")
+}
+
+Deployment_Node(latam1, "LATAM-1 Сан-Паулу (AWS sa-east-1)") {
+    ContainerDb(l1_pg, "PostgreSQL primary + sync replica", "3 AZ", "")
+    ContainerQueue(l1_k, "Kafka", "RF=3", "")
+}
+
+Deployment_Node(latam2, "LATAM-2 Мексика (AWS mx-central-1), DR для LATAM-1") {
+    ContainerDb(l2_pg_dr, "Standby LATAM-1", "PostgreSQL", "")
+    ContainerQueue(l2_k, "Kafka", "зеркало LATAM-1", "")
+}
+
+Deployment_Node(ru, "RU Москва (Yandex Cloud ru-central1)") {
+    ContainerDb(ru_pg, "PostgreSQL primary + sync replica", "3 AZ", "152-ФЗ: только в РФ")
+    ContainerDb(ru_bkp, "Бэкапы", "Object Storage, второй ЦОД РФ", "")
+    ContainerQueue(ru_k, "Kafka", "RF=3", "")
+}
+
+Rel(sea1_pg_m, sea1_pg_s, "WAL, synchronous_commit", $tags="sync")
+Rel(sea1_pg_m, sea1_pg_a, "WAL streaming", $tags="async")
+Rel(sea1_pg_m, sea2_pg_dr, "WAL streaming, lag < 30 с", $tags="async")
+Rel(sea1_k, sea2_k, "MirrorMaker 2 + offset sync", $tags="async")
+Rel(l1_pg, l2_pg_dr, "WAL streaming, lag < 30 с", $tags="async")
+Rel(l1_k, l2_k, "MirrorMaker 2", $tags="async")
+Rel(ru_pg, ru_bkp, "WAL-архив, снимки", $tags="async")
+
+Rel(cfg, gkafka, "CDC")
+Rel(gkafka, sea1_k, "config.*", $tags="async")
+Rel(gkafka, l1_k, "config.*", $tags="async")
+Rel(gkafka, ru_k, "config.*", $tags="async")
+Rel(gkafka, sea2_k, "config.*", $tags="async")
+
+Rel(sea1_k, sea1_ch, "Flink")
+Rel(sea1_ch, gch, "Агрегаты, псевдонимы", $tags="anon")
+Rel(l1_k, gch, "Псевдонимизированные события", $tags="anon")
+Rel(ru_k, gch, "Только агрегаты", $tags="anon")
+Rel(sea2_k, gch, "Только агрегаты", $tags="anon")
+
+SHOW_LEGEND()
+@enduml
